@@ -5,12 +5,15 @@ Wechat 发送提醒服务
 职责：
 1. 通过企业微信 Webhook 发送文本消息
 2. 通过企业微信 Webhook 发送图片消息
+3. 支持签名验证（当机器人开启签名验证时）
 """
 import logging
 import base64
 import hashlib
+import hmac
 import requests
 import time
+import uuid
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes
@@ -32,9 +35,57 @@ class WechatSender:
             config: 配置对象
         """
         self._wechat_url = config.wechat_webhook_url
+        self._wechat_secret = config.wechat_secret
         self._wechat_max_bytes = getattr(config, 'wechat_max_bytes', 4000)
         self._wechat_msg_type = getattr(config, 'wechat_msg_type', 'markdown')
         self._webhook_verify_ssl = getattr(config, 'webhook_verify_ssl', True)
+    
+    def _generate_signature(self, timestamp: str, nonce: str, body: str) -> str:
+        """
+        生成企业微信签名
+        
+        签名算法：
+        1. 构造签名字符串：timestamp + "\n" + nonce + "\n" + body
+        2. 使用 Secret 作为密钥，进行 HMAC-SHA256 签名
+        3. 将签名结果进行 Base64 编码
+        
+        Args:
+            timestamp: 时间戳（秒级）
+            nonce: 随机字符串
+            body: 请求体 JSON 字符串
+            
+        Returns:
+            Base64 编码的签名字符串
+        """
+        sign_str = f"{timestamp}\n{nonce}\n{body}"
+        hmac_obj = hmac.new(
+            self._wechat_secret.encode('utf-8'),
+            sign_str.encode('utf-8'),
+            hashlib.sha256
+        )
+        return base64.b64encode(hmac_obj.digest()).decode('utf-8')
+    
+    def _build_signed_url(self, body: str) -> str:
+        """
+        构建带签名的请求 URL
+        
+        Args:
+            body: 请求体 JSON 字符串
+            
+        Returns:
+            带签名参数的完整 URL
+        """
+        if not self._wechat_secret:
+            return self._wechat_url
+        
+        timestamp = str(int(time.time()))
+        nonce = str(uuid.uuid4()).replace('-', '')[:16]
+        signature = self._generate_signature(timestamp, nonce, body)
+        
+        # 解析原始 URL 并添加签名参数
+        url = self._wechat_url
+        separator = '&' if '?' in url else '?'
+        return f"{url}{separator}sign={signature}&timestamp={timestamp}&nonce={nonce}"
         
     def send_to_wechat(self, content: str) -> bool:
         """
@@ -108,8 +159,17 @@ class WechatSender:
                 "msgtype": "image",
                 "image": {"base64": b64, "md5": md5_hash},
             }
+            body = requests.models.complexjson.dumps(payload)
+            
+            # 构建带签名的 URL（如果配置了 Secret）
+            url = self._build_signed_url(body)
+            
             response = requests.post(
-                self._wechat_url, json=payload, timeout=30, verify=self._webhook_verify_ssl
+                url,
+                data=body,
+                headers={'Content-Type': 'application/json'},
+                timeout=30,
+                verify=self._webhook_verify_ssl
             )
             if response.status_code == 200:
                 result = response.json()
@@ -127,10 +187,15 @@ class WechatSender:
     def _send_wechat_message(self, content: str) -> bool:
         """发送企业微信消息"""
         payload = self._gen_wechat_payload(content)
+        body = requests.models.complexjson.dumps(payload)
+        
+        # 构建带签名的 URL（如果配置了 Secret）
+        url = self._build_signed_url(body)
         
         response = requests.post(
-            self._wechat_url,
-            json=payload,
+            url,
+            data=body,
+            headers={'Content-Type': 'application/json'},
             timeout=10,
             verify=self._webhook_verify_ssl
         )

@@ -530,7 +530,15 @@ def main() -> int:
     config = get_config()
 
     # 配置日志（输出到控制台和文件）
-    setup_logging(log_prefix="stock_analysis", debug=args.debug, log_dir=config.log_dir)
+    # 从环境变量读取调试日志文件级别（默认 WARNING，减少磁盘 IO）
+    debug_file_level_name = os.getenv("DEBUG_FILE_LEVEL", "WARNING").upper()
+    debug_file_level = getattr(logging, debug_file_level_name, logging.WARNING)
+    setup_logging(
+        log_prefix="stock_analysis",
+        debug=args.debug,
+        log_dir=config.log_dir,
+        debug_file_level=debug_file_level,
+    )
 
     logger.info("=" * 60)
     logger.info("A股自选股智能分析系统 启动")

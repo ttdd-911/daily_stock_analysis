@@ -655,10 +655,11 @@ class DatabaseManager:
             db_url = config.get_db_url()
         
         # 创建数据库引擎
+        # 注意：SQLite 单机场景不需要 pool_pre_ping，避免每次连接额外 SELECT 1
         self._engine = create_engine(
             db_url,
             echo=False,  # 设为 True 可查看 SQL 语句
-            pool_pre_ping=True,  # 连接健康检查
+            pool_pre_ping=False,  # 关闭连接健康检查，减少 IO
         )
         
         # 创建 Session 工厂
@@ -812,7 +813,7 @@ class DatabaseManager:
         query_context: Optional[Dict[str, str]] = None
     ) -> int:
         """
-        保存新闻情报到数据库
+        保存新闻情报到数据库（批量优化版）
 
         去重策略：
         - 优先按 URL 去重（唯一约束）
@@ -820,6 +821,10 @@ class DatabaseManager:
 
         关联策略：
         - query_context 记录用户查询信息（平台、用户、会话、原始指令等）
+
+        性能优化：
+        - 批量查询已存在的 URL，避免逐条 SELECT
+        - 批量插入新记录，减少数据库往返
         """
         if not response or not response.results:
             return 0
@@ -828,28 +833,65 @@ class DatabaseManager:
         query_ctx = query_context or {}
         current_query_id = (query_ctx.get("query_id") or "").strip()
 
+        # 预处理：构建所有待写入记录
+        items_to_process = []
+        for item in response.results:
+            title = (item.title or '').strip()
+            url = (item.url or '').strip()
+            source = (item.source or '').strip()
+            snippet = (item.snippet or '').strip()
+            published_date = self._parse_published_date(item.published_date)
+
+            if not title and not url:
+                continue
+
+            url_key = url or self._build_fallback_url_key(
+                code=code,
+                title=title,
+                source=source,
+                published_date=published_date
+            )
+
+            items_to_process.append({
+                'title': title,
+                'url': url_key,
+                'source': source,
+                'snippet': snippet,
+                'published_date': published_date,
+                'item': item,
+            })
+
+        if not items_to_process:
+            return 0
+
+        # 批量查询已存在的 URL（一次 SQL 查所有）
+        existing_urls = set()
+        all_urls = [item['url'] for item in items_to_process]
+
         with self.get_session() as session:
             try:
-                for item in response.results:
-                    title = (item.title or '').strip()
-                    url = (item.url or '').strip()
-                    source = (item.source or '').strip()
-                    snippet = (item.snippet or '').strip()
-                    published_date = self._parse_published_date(item.published_date)
+                # 批量查询已存在的 URL
+                if all_urls:
+                    existing_records = session.execute(
+                        select(NewsIntel.url).where(NewsIntel.url.in_(all_urls))
+                    ).scalars().all()
+                    existing_urls = set(existing_records)
 
-                    if not title and not url:
-                        continue
+                # 分类：需要更新的 vs 需要新增的
+                to_update = []
+                to_insert = []
 
-                    url_key = url or self._build_fallback_url_key(
-                        code=code,
-                        title=title,
-                        source=source,
-                        published_date=published_date
-                    )
+                for item_data in items_to_process:
+                    url_key = item_data['url']
+                    if url_key in existing_urls:
+                        to_update.append(item_data)
+                    else:
+                        to_insert.append(item_data)
 
-                    # 优先按 URL 或兜底键去重
+                # 批量更新（仍需逐条，因为需要保留首次 query_id 等逻辑）
+                for item_data in to_update:
                     existing = session.execute(
-                        select(NewsIntel).where(NewsIntel.url == url_key)
+                        select(NewsIntel).where(NewsIntel.url == item_data['url'])
                     ).scalar_one_or_none()
 
                     if existing:
@@ -857,13 +899,12 @@ class DatabaseManager:
                         existing.dimension = dimension or existing.dimension
                         existing.query = query or existing.query
                         existing.provider = response.provider or existing.provider
-                        existing.snippet = snippet or existing.snippet
-                        existing.source = source or existing.source
-                        existing.published_date = published_date or existing.published_date
+                        existing.snippet = item_data['snippet'] or existing.snippet
+                        existing.source = item_data['source'] or existing.source
+                        existing.published_date = item_data['published_date'] or existing.published_date
                         existing.fetched_at = datetime.now()
 
                         if query_context:
-                            # Keep the first query_id to avoid overwriting historical links.
                             if not existing.query_id and current_query_id:
                                 existing.query_id = current_query_id
                             existing.query_source = (
@@ -887,36 +928,37 @@ class DatabaseManager:
                             existing.requester_query = (
                                 query_context.get("requester_query") or existing.requester_query
                             )
-                    else:
-                        try:
-                            with session.begin_nested():
-                                record = NewsIntel(
-                                    code=code,
-                                    name=name,
-                                    dimension=dimension,
-                                    query=query,
-                                    provider=response.provider,
-                                    title=title,
-                                    snippet=snippet,
-                                    url=url_key,
-                                    source=source,
-                                    published_date=published_date,
-                                    fetched_at=datetime.now(),
-                                    query_id=current_query_id or None,
-                                    query_source=query_ctx.get("query_source"),
-                                    requester_platform=query_ctx.get("requester_platform"),
-                                    requester_user_id=query_ctx.get("requester_user_id"),
-                                    requester_user_name=query_ctx.get("requester_user_name"),
-                                    requester_chat_id=query_ctx.get("requester_chat_id"),
-                                    requester_message_id=query_ctx.get("requester_message_id"),
-                                    requester_query=query_ctx.get("requester_query"),
-                                )
-                                session.add(record)
-                                session.flush()
-                            saved_count += 1
-                        except IntegrityError:
-                            # 单条 URL 唯一约束冲突（如并发插入），仅跳过本条，保留本批其余成功项
-                            logger.debug("新闻情报重复（已跳过）: %s %s", code, url_key)
+
+                # 批量插入新记录
+                for item_data in to_insert:
+                    try:
+                        with session.begin_nested():
+                            record = NewsIntel(
+                                code=code,
+                                name=name,
+                                dimension=dimension,
+                                query=query,
+                                provider=response.provider,
+                                title=item_data['title'],
+                                snippet=item_data['snippet'],
+                                url=item_data['url'],
+                                source=item_data['source'],
+                                published_date=item_data['published_date'],
+                                fetched_at=datetime.now(),
+                                query_id=current_query_id or None,
+                                query_source=query_ctx.get("query_source"),
+                                requester_platform=query_ctx.get("requester_platform"),
+                                requester_user_id=query_ctx.get("requester_user_id"),
+                                requester_user_name=query_ctx.get("requester_user_name"),
+                                requester_chat_id=query_ctx.get("requester_chat_id"),
+                                requester_message_id=query_ctx.get("requester_message_id"),
+                                requester_query=query_ctx.get("requester_query"),
+                            )
+                            session.add(record)
+                            session.flush()
+                        saved_count += 1
+                    except IntegrityError:
+                        logger.debug("新闻情报重复（已跳过）: %s %s", code, item_data['url'])
 
                 session.commit()
                 logger.info(f"保存新闻情报成功: {code}, 新增 {saved_count} 条")
@@ -1299,99 +1341,98 @@ class DatabaseManager:
             return list(results)
     
     def save_daily_data(
-        self, 
-        df: pd.DataFrame, 
+        self,
+        df: pd.DataFrame,
         code: str,
         data_source: str = "Unknown"
     ) -> int:
         """
-        保存日线数据到数据库
-        
+        保存日线数据到数据库（批量 UPSERT 优化版）
+
         策略：
-        - 使用 UPSERT 逻辑（存在则更新，不存在则插入）
-        - 跳过已存在的数据，避免重复
-        
+        - 使用 SQLite INSERT OR REPLACE 批量写入，避免逐行 SELECT + INSERT
+        - 性能提升：N 行数据从 2N 次 SQL 降低到 1 次批量操作
+
         Args:
             df: 包含日线数据的 DataFrame
             code: 股票代码
             data_source: 数据来源名称
-            
+
         Returns:
             新增/更新的记录数
         """
         if df is None or df.empty:
             logger.warning(f"保存数据为空，跳过 {code}")
             return 0
-        
-        saved_count = 0
-        
+
+        # 预处理：解析日期并构建批量数据
+        records = []
+        for _, row in df.iterrows():
+            row_date = row.get('date')
+            if isinstance(row_date, str):
+                row_date = datetime.strptime(row_date, '%Y-%m-%d').date()
+            elif isinstance(row_date, datetime):
+                row_date = row_date.date()
+            elif isinstance(row_date, pd.Timestamp):
+                row_date = row_date.date()
+
+            records.append({
+                'code': code,
+                'date': row_date,
+                'open': row.get('open'),
+                'high': row.get('high'),
+                'low': row.get('low'),
+                'close': row.get('close'),
+                'volume': row.get('volume'),
+                'amount': row.get('amount'),
+                'pct_chg': row.get('pct_chg'),
+                'ma5': row.get('ma5'),
+                'ma10': row.get('ma10'),
+                'ma20': row.get('ma20'),
+                'volume_ratio': row.get('volume_ratio'),
+                'data_source': data_source,
+            })
+
+        if not records:
+            return 0
+
+        # 使用参数化批量 INSERT OR REPLACE（安全且高效）
         with self.get_session() as session:
             try:
-                for _, row in df.iterrows():
-                    # 解析日期
-                    row_date = row.get('date')
-                    if isinstance(row_date, str):
-                        row_date = datetime.strptime(row_date, '%Y-%m-%d').date()
-                    elif isinstance(row_date, datetime):
-                        row_date = row_date.date()
-                    elif isinstance(row_date, pd.Timestamp):
-                        row_date = row_date.date()
-                    
-                    # 检查是否已存在
-                    existing = session.execute(
-                        select(StockDaily).where(
-                            and_(
-                                StockDaily.code == code,
-                                StockDaily.date == row_date
-                            )
-                        )
-                    ).scalar_one_or_none()
-                    
-                    if existing:
-                        # 更新现有记录
-                        existing.open = row.get('open')
-                        existing.high = row.get('high')
-                        existing.low = row.get('low')
-                        existing.close = row.get('close')
-                        existing.volume = row.get('volume')
-                        existing.amount = row.get('amount')
-                        existing.pct_chg = row.get('pct_chg')
-                        existing.ma5 = row.get('ma5')
-                        existing.ma10 = row.get('ma10')
-                        existing.ma20 = row.get('ma20')
-                        existing.volume_ratio = row.get('volume_ratio')
-                        existing.data_source = data_source
-                        existing.updated_at = datetime.now()
-                    else:
-                        # 创建新记录
-                        record = StockDaily(
-                            code=code,
-                            date=row_date,
-                            open=row.get('open'),
-                            high=row.get('high'),
-                            low=row.get('low'),
-                            close=row.get('close'),
-                            volume=row.get('volume'),
-                            amount=row.get('amount'),
-                            pct_chg=row.get('pct_chg'),
-                            ma5=row.get('ma5'),
-                            ma10=row.get('ma10'),
-                            ma20=row.get('ma20'),
-                            volume_ratio=row.get('volume_ratio'),
-                            data_source=data_source,
-                        )
-                        session.add(record)
-                        saved_count += 1
-                
+                conn = session.connection()
+                now_str = datetime.now().isoformat()
+
+                # 使用参数化查询，避免 SQL 注入
+                sql_template = """
+                INSERT OR REPLACE INTO stock_daily
+                (code, date, open, high, low, close, volume, amount,
+                 pct_chg, ma5, ma10, ma20, volume_ratio, data_source,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """
+
+                # 构建参数列表
+                params = [
+                    (
+                        r['code'], str(r['date']), r['open'], r['high'],
+                        r['low'], r['close'], r['volume'], r['amount'],
+                        r['pct_chg'], r['ma5'], r['ma10'], r['ma20'],
+                        r['volume_ratio'], r['data_source'], now_str, now_str
+                    )
+                    for r in records
+                ]
+
+                # 批量执行
+                conn.execute(sql_template, params)
                 session.commit()
-                logger.info(f"保存 {code} 数据成功，新增 {saved_count} 条")
-                
+                logger.info(f"保存 {code} 数据成功，批量写入 {len(records)} 条")
+
             except Exception as e:
                 session.rollback()
                 logger.error(f"保存 {code} 数据失败: {e}")
                 raise
-        
-        return saved_count
+
+        return len(records)
     
     def get_analysis_context(
         self, 

@@ -55,6 +55,7 @@ def setup_logging(
     console_level: Optional[int] = None,
     debug: bool = False,
     extra_quiet_loggers: Optional[List[str]] = None,
+    debug_file_level: Optional[int] = None,
 ) -> None:
     """
     统一的日志系统初始化
@@ -62,7 +63,7 @@ def setup_logging(
     配置三层日志输出：
     1. 控制台：根据 debug 参数或 console_level 设置级别
     2. 常规日志文件：INFO 级别，10MB 轮转，保留 5 个备份
-    3. 调试日志文件：DEBUG 级别，50MB 轮转，保留 3 个备份
+    3. 调试日志文件：默认 WARNING 级别（可通过 debug_file_level 覆盖），50MB 轮转，保留 3 个备份
 
     Args:
         log_prefix: 日志文件名前缀（如 "api_server" -> api_server_20240101.log）
@@ -70,6 +71,7 @@ def setup_logging(
         console_level: 控制台日志级别（可选，优先于 debug 参数）
         debug: 是否启用调试模式（控制台输出 DEBUG 级别）
         extra_quiet_loggers: 额外需要降低日志级别的第三方库列表
+        debug_file_level: 调试日志文件级别（默认 WARNING，设为 logging.DEBUG 可恢复旧行为）
     """
     # 确定控制台日志级别
     if console_level is not None:
@@ -115,14 +117,17 @@ def setup_logging(
     file_handler.setFormatter(rel_formatter)
     root_logger.addHandler(file_handler)
 
-    # Handler 3: 调试日志文件（DEBUG 级别，包含所有详细信息）
+    # Handler 3: 调试日志文件（默认 WARNING 级别，减少磁盘 IO）
+    # 注意：debug_file_level 默认为 WARNING，大幅减少日志写入量
+    # 如需完整 DEBUG 日志，可传入 debug_file_level=logging.DEBUG
+    _debug_level = debug_file_level if debug_file_level is not None else logging.WARNING
     debug_handler = RotatingFileHandler(
         debug_log_file,
         maxBytes=50 * 1024 * 1024,  # 50MB
         backupCount=3,
         encoding='utf-8'
     )
-    debug_handler.setLevel(logging.DEBUG)
+    debug_handler.setLevel(_debug_level)
     debug_handler.setFormatter(rel_formatter)
     root_logger.addHandler(debug_handler)
 

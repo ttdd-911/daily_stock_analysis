@@ -535,6 +535,8 @@ class Config:
     
     # 企业微信 Webhook
     wechat_webhook_url: Optional[str] = None
+    # 企业微信机器人签名验证（开启后需要配置 Secret）
+    wechat_secret: Optional[str] = None
     
     # 飞书 Webhook
     feishu_webhook_url: Optional[str] = None
@@ -1169,6 +1171,7 @@ class Config:
             ),
             agent_event_alert_rules_json=os.getenv('AGENT_EVENT_ALERT_RULES_JSON', ''),
             wechat_webhook_url=os.getenv('WECHAT_WEBHOOK_URL'),
+            wechat_secret=os.getenv('WECHAT_SECRET'),
             feishu_webhook_url=os.getenv('FEISHU_WEBHOOK_URL'),
             telegram_bot_token=os.getenv('TELEGRAM_BOT_TOKEN'),
             telegram_chat_id=os.getenv('TELEGRAM_CHAT_ID'),
