@@ -620,6 +620,56 @@ class LLMUsage(Base):
     called_at = Column(DateTime, default=datetime.now, index=True)
 
 
+class SimulationHistory(Base):
+    """
+    模拟分析历史记录表（独立于实时分析，用于历史回测）
+
+    核心设计：
+    - simulated_date: 模拟的分析日期（假装"今天"是这一天）
+    - actual_created_at: 实际创建时间（运行模拟的时间）
+    - 与 AnalysisHistory 完全隔离，避免混淆
+    """
+
+    __tablename__ = 'simulation_history'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    # 模拟批次 ID（同一批模拟共享）
+    simulation_batch_id = Column(String(64), index=True)
+
+    # 股票信息
+    code = Column(String(10), nullable=False, index=True)
+    name = Column(String(50))
+
+    # 核心日期字段
+    simulated_date = Column(Date, nullable=False, index=True)  # 模拟的分析日期
+    actual_created_at = Column(DateTime, default=datetime.now, index=True)  # 实际创建时间
+
+    # 核心结论（与 AnalysisHistory 结构一致）
+    sentiment_score = Column(Integer)
+    operation_advice = Column(String(20))
+    trend_prediction = Column(String(50))
+    analysis_summary = Column(Text)
+
+    # 详细数据
+    raw_result = Column(Text)
+    context_snapshot = Column(Text)  # 完整的上下文快照（用于审计）
+
+    # 狙击点位
+    ideal_buy = Column(Float)
+    secondary_buy = Column(Float)
+    stop_loss = Column(Float)
+    take_profit = Column(Float)
+
+    # 模拟元数据
+    simulation_mode = Column(String(16), default='historical')  # historical / custom
+    llm_model = Column(String(128))  # 使用的模型
+
+    __table_args__ = (
+        Index('ix_simulation_batch_code_date', 'simulation_batch_id', 'code', 'simulated_date'),
+    )
+
+
 class DatabaseManager:
     """
     数据库管理器 - 单例模式

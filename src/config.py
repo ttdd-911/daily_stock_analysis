@@ -636,6 +636,11 @@ class Config:
     backtest_min_age_days: int = 14
     backtest_engine_version: str = "v1"
     backtest_neutral_band_pct: float = 2.0
+
+    # === 历史模拟配置 ===
+    simulation_enabled: bool = True
+    simulation_default_lookback_days: int = 90  # 模拟时回看的历史天数
+    simulation_delay_seconds: float = 1.0  # 每次模拟间隔（避免 LLM 限流）
     
     # === 日志配置 ===
     log_dir: str = "./logs"  # 日志文件目录
